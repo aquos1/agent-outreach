@@ -14,8 +14,9 @@ each function's own docstring for the exact call-order rule.
 """
 from __future__ import annotations
 
-import sqlite3
 from urllib.parse import urlparse
+
+from db.connect import connect
 
 
 def _domain_from_url(url: str | None) -> str | None:
@@ -60,7 +61,7 @@ def dedup_filter(candidates: list[dict], db_path: str = "db/outreach.db") -> lis
     applies post-enrichment (once real `organization.website_url` is present
     on enriched match rows, per insert_enriched below).
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     try:
         cur = conn.cursor()
         cur.execute(
@@ -115,7 +116,7 @@ def insert_enriched(
     `match.get("organization_name")` only as a defensive fallback in case
     Apollo ever adds that flat field.
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     try:
         cur = conn.cursor()
         if rows:
@@ -179,7 +180,7 @@ def update_draft(
     primary key) is the match key, matching how insert_enriched stores it
     and what the caller's raw Apollo match dict carries as `id`.
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     try:
         cur = conn.cursor()
         cur.execute(
@@ -202,7 +203,7 @@ def archive_review_queue(
     keep_ids stay visible, so a person Apollo skipped can still be retried.
     Everyone else stays stored and is skipped by later searches.
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     try:
         cur = conn.cursor()
         if keep_ids:
@@ -237,7 +238,7 @@ def get_drafted_by_path(
     -> fetchall inside try/finally, transform into plain dicts outside the
     connection block.
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     try:
         cur = conn.cursor()
         cur.execute(
@@ -272,7 +273,7 @@ def mark_contact_created(
     out of get_drafted_by_path (breaking the retry guarantee) and would
     wrongly add an un-contacted person to the dedup registry.
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     try:
         cur = conn.cursor()
         cur.execute(
@@ -295,7 +296,7 @@ def mark_sequenced(prospect_id: int, db_path: str = "db/outreach.db") -> None:
     silently removes it from the retryable `status='drafted'` queue,
     violating D-08 (04-RESEARCH.md Pitfall 5).
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     try:
         cur = conn.cursor()
         cur.execute(

@@ -8,8 +8,7 @@ into a SQL string (Phase 1 Security Domain rule, T-02-01).
 """
 from __future__ import annotations
 
-import sqlite3
-
+from db.connect import connect
 from personalization.templates import PATH_TEMPLATES
 
 
@@ -21,7 +20,7 @@ def get_template(path_slug: str, db_path: str = "db/outreach.db") -> tuple[str, 
     (04-RESEARCH.md Assumption A4), so merely viewing the queue never
     creates a permanent override.
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     try:
         cur = conn.cursor()
         cur.execute(
@@ -50,7 +49,7 @@ def save_template_override(
     other write here is a plain INSERT or UPDATE); kept inside this single
     function rather than generalized into a helper.
     """
-    conn = sqlite3.connect(db_path)
+    conn = connect(db_path)
     try:
         conn.execute(
             "INSERT INTO template_override (path, subject, body, updated_at) "
