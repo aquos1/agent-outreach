@@ -86,6 +86,33 @@ def test_search_people_error_codes(monkeypatch, mock_requests_response):
     assert message == "OK"
 
 
+def test_search_people_sends_domain_and_location_instead_of_keywords(monkeypatch, mock_requests_response):
+    from apollo.client import search_people
+
+    captured = {}
+
+    def _post(url, headers, json, timeout, params=None):
+        captured["json"] = json
+        return mock_requests_response(200, {"people": []})
+
+    monkeypatch.setattr(requests, "post", _post)
+    search_people(
+        "good-key",
+        ["Head of Product"],
+        ["apple"],
+        person_locations=["Seattle"],
+        organization_domains=["apple.com"],
+        person_seniorities=["director"],
+    )
+
+    body = captured["json"]
+    assert body["q_organization_domains_list"] == ["apple.com"]
+    assert body["person_locations"] == ["Seattle"]
+    assert body["person_seniorities"] == ["director"]
+    assert body["include_similar_titles"] is False
+    assert "q_organization_keyword_tags" not in body
+
+
 def test_search_people_never_raises_on_network(monkeypatch):
     from apollo.client import search_people
 

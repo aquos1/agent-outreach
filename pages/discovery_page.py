@@ -41,9 +41,13 @@ from discovery.logic import (
     CONTACT_CAP,
     PATH_CONFIG,
     PATH_OPTIONS,
+    SENIORITY_OPTIONS,
     build_search_filters,
+    company_query,
     cost_estimate,
     filter_has_email,
+    rank_by_title,
+    to_filter_list,
 )
 from personalization.generator import (
     build_opening_line,
@@ -54,8 +58,8 @@ from personalization.templates import assemble_email
 
 st.title("Contact Discovery")
 st.caption(
-    "Pick a path, tell us who you're looking for, and we'll find verified "
-    "contacts — no filters to configure."
+    "Pick a path, name the companies and the role, and we'll find verified "
+    "contacts."
 )
 
 # Read once; never re-validate here — app.py/health_page.py's boot-time gate
@@ -73,19 +77,35 @@ if "draft_result" not in st.session_state:
 selected_path = st.selectbox(
     "Outreach path", PATH_OPTIONS, index=None, placeholder="Select an outreach path..."
 )
-company_type = st.text_input(
-    "Company type or industry",
-    placeholder="e.g. software startups, nonprofits, apparel brands",
+companies_text = st.text_input(
+    "Companies",
+    placeholder="e.g. Amazon, Microsoft, Apple, Google",
+)
+industry_text = st.text_input(
+    "Industry keywords",
+    placeholder="Optional. e.g. software, fintech. Leave blank if you named companies.",
 )
 target_role = st.text_input(
-    "Target role", placeholder="e.g. Marketing Director, Head of Partnerships"
+    "Target role", placeholder="e.g. Head of Product, VP of Engineering"
+)
+location_text = st.text_input(
+    "Location",
+    placeholder="Optional. e.g. Seattle",
+)
+seniority_labels = st.multiselect(
+    "Seniority",
+    list(SENIORITY_OPTIONS),
+    placeholder="Optional. Leave blank for any level.",
 )
 st.caption(
-    "We search Apollo using these words directly — try a few different terms "
-    "if you don't get good matches."
+    "Results are ordered by how closely the job title matches what you typed. "
+    "A company with no one in that role is skipped. Location is where the "
+    "person is based. Apollo cannot filter by LinkedIn connection or by school."
 )
 
-find_disabled = not selected_path or not (company_type.strip() or target_role.strip())
+find_disabled = not selected_path or not (
+    companies_text.strip() or industry_text.strip() or target_role.strip()
+)
 
 if st.button(
     "Find Contacts",
@@ -100,9 +120,45 @@ if st.button(
     with st.spinner("Searching Apollo for matching contacts..."):
         try:
             person_titles, org_keyword_tags = build_search_filters(
-                company_type, target_role
+                industry_text, target_role
             )
-            people, message = search_people(apollo_key, person_titles, org_keyword_tags)
+            locations = to_filter_list(location_text)
+            seniorities = [SENIORITY_OPTIONS[label] for label in seniority_labels]
+            companies = to_filter_list(companies_text)
+            if companies:
+                groups: list[list[dict]] = []
+                message = "OK"
+                failures = 0
+                for company in companies:
+                    kind, value = company_query(company)
+                    batch, batch_message = search_people(
+                        apollo_key,
+                        person_titles,
+                        person_locations=locations,
+                        organization_domains=value if kind == "domains" else None,
+                        organization_name=value if kind == "name" else None,
+                        person_seniorities=seniorities,
+                        per_page=100,
+                    )
+                    if batch is None:
+                        failures += 1
+                        message = batch_message
+                        groups.append([])
+                    else:
+                        groups.append(filter_has_email(batch))
+                if failures == len(companies):
+                    people = None
+                else:
+                    people = [person for group in groups for person in group]
+                    message = "OK"
+            else:
+                people, message = search_people(
+                    apollo_key,
+                    person_titles,
+                    org_keyword_tags,
+                    person_locations=locations,
+                    person_seniorities=seniorities,
+                )
         except Exception:
             people, message = (
                 None,
@@ -115,6 +171,7 @@ if st.button(
             try:
                 candidates = filter_has_email(people)  # DISC-02
                 candidates = dedup_filter(candidates)  # DEDUP-02
+                candidates = rank_by_title(candidates, person_titles)
             except Exception:
                 candidates = None
 
@@ -149,7 +206,7 @@ if find_result is not None:
         matched = find_result["matched"]
         if matched > CONTACT_CAP:
             st.info(
-                f"Found {matched} new contacts — showing the first {CONTACT_CAP}. "
+                f"Found {matched} new contacts — keeping {CONTACT_CAP}. "
                 f"Enriching will use up to {CONTACT_CAP} credits.",
                 icon=":material/manage_search:",
             )
@@ -298,12 +355,16 @@ if find_result is not None:
                     "Company": (match.get("organization") or {}).get("name"),
                     "Title": match.get("title"),
                     "Email": match.get("email"),
+                    "LinkedIn": match.get("linkedin_url"),
                 }
                 for match in rows
             ]
-            # D-11/D-13: exactly Name/Company/Title/Email, st.dataframe,
-            # read-only — no on_select (D-10).
-            st.dataframe(table_rows)
+            st.dataframe(
+                table_rows,
+                column_config={
+                    "LinkedIn": st.column_config.LinkColumn("LinkedIn"),
+                },
+            )
 
             if draft_result is not None:
                 if draft_result.get("error"):

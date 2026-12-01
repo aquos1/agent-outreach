@@ -65,7 +65,12 @@ from apollo.client import (
     ensure_custom_field,
     update_contact_custom_field,
 )
-from db.prospects import get_drafted_by_path, mark_contact_created, mark_sequenced
+from db.prospects import (
+    archive_review_queue,
+    get_drafted_by_path,
+    mark_contact_created,
+    mark_sequenced,
+)
 from db.templates_store import get_template, save_template_override
 from discovery.logic import PATH_CONFIG, PATH_OPTIONS
 from personalization.templates import PATH_TEMPLATES, assemble_email, validate_template_fields
@@ -107,7 +112,10 @@ sending_account_id = st.secrets.get("APOLLO_SENDING_EMAIL_ACCOUNT_ID")
 # would add an Apollo round-trip to Health/Discovery, which don't need this
 # field, and would hard-stop the whole app over a capability only this page
 # uses).
-if "opening_line_field_id" not in st.session_state:
+# Retry while the id is missing. A failed lookup used to stick for the whole
+# browser session and leave both approve buttons disabled with the reason
+# only at the top of a long queue.
+if not st.session_state.get("opening_line_field_id"):
     try:
         field_id, field_message = ensure_custom_field(apollo_key)
     except Exception:
@@ -164,6 +172,17 @@ if st.session_state.get("_approve_scope_path") != slug:
     st.session_state.approve_result = None
     st.session_state.pending_approval = None
     st.session_state._approve_scope_path = slug
+
+
+def _deselect_queue() -> None:
+    """Clear every review-queue checkbox.
+
+    Streamlit sends the boxes' current checked state along with the button
+    click and writes that state back after this callback. Bumping the widget
+    generation gives the boxes new keys, so that old checked state is ignored.
+    """
+    st.session_state.sel_generation = st.session_state.get("sel_generation", 0) + 1
+    st.session_state.sel_force_unchecked = True
 
 
 @st.dialog("Confirm enrollment")
@@ -345,6 +364,10 @@ if rows is not None:
                         for prospect_id in enrolled_ids:
                             mark_contact_created(prospect_id, prospect_to_contact[prospect_id])
                             mark_sequenced(prospect_id)
+                        # People the teammate left unchecked leave the queue
+                        # but stay stored. The submitted ids stay, including
+                        # anyone Apollo skipped, so those can be retried.
+                        archive_review_queue(slug, keep_ids=target_ids)
                         st.session_state.approve_result = {
                             "error": None,
                             "path": slug,
@@ -371,7 +394,12 @@ if rows is not None:
         )
     else:
         n = len(rows)
-        st.caption(f"{n} draft{'' if n == 1 else 's'} ready for review.")
+        st.caption(
+            f"{n} new draft{'' if n == 1 else 's'} from your latest search. "
+            "People you approve are saved. People you leave unchecked are "
+            "saved too, then removed from this list so a later search will "
+            "not ask you to review them again."
+        )
 
         # D-07/D-08/D-12: only apply an approve outcome to the currently
         # selected path — a stale result from another path is ignored.
@@ -404,6 +432,18 @@ if rows is not None:
                         icon=":material/error:",
                     )
 
+        if "sel_generation" not in st.session_state:
+            st.session_state.sel_generation = 0
+        force_unchecked = bool(st.session_state.get("sel_force_unchecked"))
+        selectable = any(row["id"] not in enrolled_ids_set for row in rows)
+        if selectable:
+            st.button(
+                "Deselect all",
+                type="secondary",
+                icon=":material/check_box_outline_blank:",
+                on_click=_deselect_queue,
+            )
+
         header_cols = st.columns([1, 3, 3, 3, 2])
         header_cols[0].markdown("**Select**")
         header_cols[1].markdown("**Name**")
@@ -429,9 +469,16 @@ if rows is not None:
                 # QUEUE-03: default checked — a teammate unchecks to exclude
                 # a specific contact from the next Approve action. A skipped
                 # row (D-08) keeps this same interactive checkbox so it stays
-                # retryable.
+                # retryable. The generation suffix lets Deselect all replace
+                # the boxes instead of fighting the checked state Streamlit
+                # restores from the browser.
+                select_key = f"sel_{row['id']}_{st.session_state.sel_generation}"
+                if select_key not in st.session_state:
+                    st.session_state[select_key] = not force_unchecked
                 checked = row_cols[0].checkbox(
-                    "", value=True, key=f"sel_{row['id']}", label_visibility="collapsed"
+                    f"Select {name}",
+                    key=select_key,
+                    label_visibility="collapsed",
                 )
                 if checked:
                     selected_ids.append(row["id"])
@@ -473,6 +520,23 @@ if rows is not None:
                         "the saved opening line only."
                     )
                     st.code(row.get("opening_line") or "", language=None)
+
+        st.session_state.sel_force_unchecked = False
+
+        if missing_secret_key:
+            st.warning(
+                f"Approving is paused for this path — the secret `{missing_secret_key}` "
+                "is missing. Add it to .streamlit/secrets.toml locally, or the "
+                "Community Cloud secrets console.",
+                icon=":material/error:",
+            )
+        elif st.session_state.opening_line_field_id is None:
+            st.error(
+                f"{st.session_state.opening_line_field_message} Emails would send "
+                "without the personalized opening line, so approving is paused "
+                "until this resolves.",
+                icon=":material/cancel:",
+            )
 
         approve_cols = st.columns(2, gap="small")
         approve_selected_clicked = approve_cols[0].button(

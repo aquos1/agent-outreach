@@ -98,6 +98,7 @@ _NEW_COLUMNS = [
     ("draft_source", "TEXT"),  # 'ai' | 'fallback'
     ("title", "TEXT"),         # Apollo match title -- backs QUEUE-02's role column
     ("last_name", "TEXT"),     # backs Phase 4's Apollo contact-creation payload
+    ("in_queue", "INTEGER NOT NULL DEFAULT 1"),  # 0 = saved, but hidden from Review Queue
 ]
 
 
@@ -116,6 +117,27 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
                 raise
 
 
+def _archive_older_draft_batches(conn: sqlite3.Connection) -> None:
+    """Hide drafted contacts older than the latest batch for their path.
+
+    The latest batch is every draft created within two minutes of that
+    path's newest draft. Older drafts stay stored so search will not offer
+    those people again. Safe to run on every boot.
+    """
+    conn.execute(
+        """
+        UPDATE prospect
+        SET in_queue = 0
+        WHERE status = 'drafted'
+          AND in_queue = 1
+          AND created_at < datetime(
+                (SELECT MAX(p2.created_at) FROM prospect p2
+                 WHERE p2.path = prospect.path AND p2.status = 'drafted'),
+                '-2 minutes')
+        """
+    )
+
+
 def ensure_schema(db_path: str = "db/outreach.db") -> None:
     """Create the dedup registry schema if it does not already exist.
 
@@ -132,6 +154,7 @@ def ensure_schema(db_path: str = "db/outreach.db") -> None:
         conn.executescript(DDL)
         conn.executescript(VIEW_DDL)
         _migrate_columns(conn)
+        _archive_older_draft_batches(conn)
         conn.commit()
     finally:
         conn.close()

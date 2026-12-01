@@ -493,3 +493,176 @@ def test_partial_enrollment_leaves_skipped_drafted(tmp_db_path):
     remaining_ids = {row["id"] for row in remaining_drafted}
     assert skipped_id in remaining_ids
     assert enrolled_id not in remaining_ids
+
+
+def test_dedup_skips_people_already_saved_even_without_enrollment(tmp_db_path):
+    """A person left unapproved is still stored, so a later search drops them.
+    A different person at the same company is still allowed through."""
+    from db.schema import ensure_schema
+
+    ensure_schema(tmp_db_path)
+
+    from db.prospects import dedup_filter, insert_enriched, update_draft
+
+    insert_enriched(
+        [
+            {
+                "id": "already-seen",
+                "name": "Jamie Smith",
+                "organization_name": "Acme Co",
+                "email": "jamie@acme.com",
+            }
+        ],
+        path="client_sourcing",
+        db_path=tmp_db_path,
+    )
+    update_draft("already-seen", "Opener.", "ai", db_path=tmp_db_path)
+
+    result = dedup_filter(
+        [
+            {"id": "already-seen", "organization": {"website_url": "https://acme.com"}},
+            {"id": "someone-else", "organization": {"website_url": "https://acme.com"}},
+        ],
+        db_path=tmp_db_path,
+    )
+
+    assert [person["id"] for person in result] == ["someone-else"]
+
+
+def test_new_search_replaces_the_review_queue_but_keeps_the_rows(tmp_db_path):
+    from db.schema import ensure_schema
+
+    ensure_schema(tmp_db_path)
+
+    from db.prospects import get_drafted_by_path, insert_enriched, update_draft
+
+    insert_enriched(
+        [
+            {
+                "id": "old-1",
+                "name": "Old One",
+                "organization_name": "Acme Co",
+                "email": "old@acme.com",
+            }
+        ],
+        path="client_sourcing",
+        db_path=tmp_db_path,
+    )
+    update_draft("old-1", "Old opener.", "ai", db_path=tmp_db_path)
+
+    insert_enriched(
+        [
+            {
+                "id": "new-1",
+                "name": "New One",
+                "organization_name": "Beta Co",
+                "email": "new@beta.com",
+            }
+        ],
+        path="client_sourcing",
+        db_path=tmp_db_path,
+    )
+    update_draft("new-1", "New opener.", "ai", db_path=tmp_db_path)
+
+    visible = {row["name"] for row in get_drafted_by_path("client_sourcing", db_path=tmp_db_path)}
+    assert visible == {"New One"}
+
+    conn = sqlite3.connect(tmp_db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT status, in_queue FROM prospect WHERE apollo_person_id = ?",
+            ("old-1",),
+        )
+        status, in_queue = cur.fetchone()
+    finally:
+        conn.close()
+
+    assert status == "drafted"
+    assert in_queue == 0
+
+
+def test_archive_review_queue_hides_unchecked_and_keeps_the_rest(tmp_db_path):
+    from db.schema import ensure_schema
+
+    ensure_schema(tmp_db_path)
+
+    from db.prospects import (
+        archive_review_queue,
+        get_drafted_by_path,
+        insert_enriched,
+        update_draft,
+    )
+
+    insert_enriched(
+        [
+            {
+                "id": "keep-me",
+                "name": "Keep Me",
+                "organization_name": "Acme Co",
+                "email": "keep@acme.com",
+            },
+            {
+                "id": "drop-me",
+                "name": "Drop Me",
+                "organization_name": "Beta Co",
+                "email": "drop@beta.com",
+            },
+        ],
+        path="client_sourcing",
+        db_path=tmp_db_path,
+    )
+    update_draft("keep-me", "Opener.", "ai", db_path=tmp_db_path)
+    update_draft("drop-me", "Opener.", "ai", db_path=tmp_db_path)
+
+    conn = sqlite3.connect(tmp_db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT id FROM prospect WHERE apollo_person_id = ?", ("keep-me",))
+        keep_id = cur.fetchone()[0]
+    finally:
+        conn.close()
+
+    archive_review_queue("client_sourcing", keep_ids=[keep_id], db_path=tmp_db_path)
+
+    visible = {row["name"] for row in get_drafted_by_path("client_sourcing", db_path=tmp_db_path)}
+    assert visible == {"Keep Me"}
+
+    conn = sqlite3.connect(tmp_db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM prospect WHERE apollo_person_id = ?", ("drop-me",))
+        still_stored = cur.fetchone()[0]
+    finally:
+        conn.close()
+
+    assert still_stored == 1
+
+
+def test_boot_hides_drafts_from_earlier_searches(tmp_db_path):
+    from db.schema import ensure_schema
+
+    ensure_schema(tmp_db_path)
+
+    conn = sqlite3.connect(tmp_db_path)
+    try:
+        conn.execute(
+            "INSERT INTO prospect (name, apollo_person_id, path, status, created_at) "
+            "VALUES (?, ?, 'client_sourcing', 'drafted', '2026-12-01 05:00:00')",
+            ("Earlier", "earlier-id"),
+        )
+        conn.execute(
+            "INSERT INTO prospect (name, apollo_person_id, path, status, created_at) "
+            "VALUES (?, ?, 'client_sourcing', 'drafted', '2026-12-01 07:17:30')",
+            ("Latest", "latest-id"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    ensure_schema(tmp_db_path)
+
+    from db.prospects import get_drafted_by_path
+
+    visible = {row["name"] for row in get_drafted_by_path("client_sourcing", db_path=tmp_db_path)}
+    assert visible == {"Latest"}

@@ -151,20 +151,35 @@ def _post_with_retry(
 def search_people(
     api_key: str,
     person_titles: list[str],
-    org_keyword_tags: list[str],
+    org_keyword_tags: list[str] | None = None,
+    person_locations: list[str] | None = None,
+    organization_domains: list[str] | None = None,
+    organization_name: str | None = None,
+    person_seniorities: list[str] | None = None,
     per_page: int = 100,
     page: int = 1,
 ) -> tuple[list[dict] | None, str]:
-    """Search Apollo for people matching titles/org keywords (DISC-03, 0 credits).
+    """Search Apollo for people (DISC-03, 0 credits).
 
-    Returns (people_or_None, message). Never raises.
+    A company domain or organization name is sent instead of keyword tags
+    when one is provided, so "Apple" does not also match unrelated companies
+    that merely carry an Apple keyword. Location and seniority are optional
+    AND filters. Returns (people_or_None, message). Never raises.
     """
-    payload = {
-        "person_titles": person_titles,
-        "q_organization_keyword_tags": org_keyword_tags,
-        "per_page": per_page,
-        "page": page,
-    }
+    payload: dict = {"per_page": per_page, "page": page}
+    if person_titles:
+        payload["person_titles"] = person_titles
+        payload["include_similar_titles"] = False
+    if person_locations:
+        payload["person_locations"] = person_locations
+    if person_seniorities:
+        payload["person_seniorities"] = person_seniorities
+    if organization_domains:
+        payload["q_organization_domains_list"] = organization_domains
+    elif organization_name:
+        payload["q_organization_name"] = organization_name
+    elif org_keyword_tags:
+        payload["q_organization_keyword_tags"] = org_keyword_tags
     resp = _post_with_retry(f"{APOLLO_BASE}/mixed_people/api_search", api_key, payload)
     if resp is None:
         return None, "Contact search failed — check your internet connection and try again."

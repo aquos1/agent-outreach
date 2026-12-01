@@ -63,12 +63,16 @@ def dedup_filter(candidates: list[dict], db_path: str = "db/outreach.db") -> lis
     conn = sqlite3.connect(db_path)
     try:
         cur = conn.cursor()
+        cur.execute(
+            "SELECT apollo_person_id FROM prospect WHERE apollo_person_id IS NOT NULL"
+        )
+        stored_ids = {row[0] for row in cur.fetchall() if row[0]}
         cur.execute("SELECT apollo_person_id, dedupable_domain FROM contacted_registry")
         rows = cur.fetchall()
     finally:
         conn.close()
 
-    known_ids = {row[0] for row in rows if row[0]}
+    known_ids = stored_ids | {row[0] for row in rows if row[0]}
     known_domains = {row[1] for row in rows if row[1]}
 
     survivors = []
@@ -114,6 +118,14 @@ def insert_enriched(
     conn = sqlite3.connect(db_path)
     try:
         cur = conn.cursor()
+        if rows:
+            # A new search replaces the visible queue. The previous drafts stay
+            # stored, so those people are not offered again.
+            cur.execute(
+                "UPDATE prospect SET in_queue = 0, updated_at = CURRENT_TIMESTAMP "
+                "WHERE path = ? AND status = 'drafted' AND in_queue = 1",
+                (path,),
+            )
         count = 0
         for match in rows:
             name = match.get("name")
@@ -182,16 +194,44 @@ def update_draft(
         conn.close()
 
 
+def archive_review_queue(
+    path: str, keep_ids: list[int] | None = None, db_path: str = "db/outreach.db"
+) -> None:
+    """Remove drafted contacts from the Review Queue without deleting them.
+
+    keep_ids stay visible, so a person Apollo skipped can still be retried.
+    Everyone else stays stored and is skipped by later searches.
+    """
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.cursor()
+        if keep_ids:
+            placeholders = ",".join("?" * len(keep_ids))
+            cur.execute(
+                "UPDATE prospect SET in_queue = 0, updated_at = CURRENT_TIMESTAMP "
+                f"WHERE path = ? AND status = 'drafted' AND in_queue = 1 "
+                f"AND id NOT IN ({placeholders})",
+                (path, *keep_ids),
+            )
+        else:
+            cur.execute(
+                "UPDATE prospect SET in_queue = 0, updated_at = CURRENT_TIMESTAMP "
+                "WHERE path = ? AND status = 'drafted' AND in_queue = 1",
+                (path,),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def get_drafted_by_path(
     path_slug: str, db_path: str = "db/outreach.db"
 ) -> list[dict]:
-    """Return every status='drafted' prospect for path_slug, as plain dicts.
+    """Return the drafted prospects still waiting in this path's review queue.
 
-    This is the Review Queue's source query (QUEUE-01): a teammate must see
-    every drafted contact for the selected path, with nothing withheld.
-    Skipped contacts (Phase 4's later Approve flow, D-08) intentionally stay
-    visible here too, since they remain at status='drafted' and this query
-    has no awareness of "skipped" as a separate state.
+    Older batches stay in the table with in_queue = 0. They are saved so
+    search will not offer them again, and they are not shown here. Apollo
+    skips that were kept in the queue remain visible so they can be retried.
 
     Follows dedup_filter's connection lifecycle exactly: connect -> execute
     -> fetchall inside try/finally, transform into plain dicts outside the
@@ -203,7 +243,7 @@ def get_drafted_by_path(
         cur.execute(
             "SELECT id, name, first_name, last_name, company, company_domain, "
             "email, title, path, opening_line FROM prospect "
-            "WHERE status = 'drafted' AND path = ? ORDER BY id",
+            "WHERE status = 'drafted' AND path = ? AND in_queue = 1 ORDER BY id",
             (path_slug,),
         )
         rows = cur.fetchall()

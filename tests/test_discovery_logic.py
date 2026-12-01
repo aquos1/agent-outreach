@@ -77,3 +77,54 @@ def test_path_does_not_affect_filters():
     person_titles, org_keyword_tags = baseline
     assert person_titles == ["Marketing Director", "Head of Partnerships"]
     assert org_keyword_tags == ["software startups", "nonprofits"]
+
+
+def test_company_query_uses_domain_for_a_single_name():
+    from discovery.logic import company_query
+
+    assert company_query("Apple") == ("domains", ["apple.com"])
+    assert company_query("apple.com") == ("domains", ["apple.com"])
+    assert company_query("www.microsoft.com") == ("domains", ["microsoft.com"])
+    assert company_query("G5 Entertainment") == ("name", "G5 Entertainment")
+
+
+def test_rank_by_title_drops_loose_titles_and_prefers_exact_matches():
+    from discovery.logic import rank_by_title
+
+    people = [
+        {"id": "designer", "title": "Product Designer"},
+        {"id": "senior", "title": "Senior Product Manager"},
+        {"id": "exact", "title": "Product Manager"},
+        {"id": "blank", "title": None},
+    ]
+    ranked = rank_by_title(people, ["Product Manager"])
+
+    assert [person["id"] for person in ranked] == ["exact", "senior"]
+
+
+def test_rank_by_title_keeps_everyone_when_no_role_was_requested():
+    from discovery.logic import rank_by_title
+
+    people = [{"id": "a", "title": "Product Designer"}, {"id": "b", "title": "Engineer"}]
+    assert rank_by_title(people, []) == people
+
+
+def test_interleave_people_mixes_companies_before_the_cap():
+    from discovery.logic import interleave_people
+
+    apple = [{"id": f"a{i}", "organization": {"name": "Apple"}} for i in range(5)]
+    amazon = [{"id": f"z{i}", "organization": {"name": "Amazon"}} for i in range(5)]
+    mixed, total = interleave_people([apple, amazon], cap=4)
+
+    assert total == 10
+    assert [person["id"] for person in mixed] == ["a0", "z0", "a1", "z1"]
+
+
+def test_interleave_people_skips_duplicate_ids():
+    from discovery.logic import interleave_people
+
+    shared = {"id": "same", "organization": {"name": "Apple"}}
+    mixed, total = interleave_people([[shared, {"id": "a2"}], [shared]], cap=5)
+
+    assert total == 2
+    assert [person["id"] for person in mixed] == ["same", "a2"]
