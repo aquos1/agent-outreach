@@ -111,6 +111,41 @@ def test_search_people_sends_domain_and_location_instead_of_keywords(monkeypatch
     assert body["person_seniorities"] == ["director"]
     assert body["include_similar_titles"] is False
     assert "q_organization_keyword_tags" not in body
+    assert "person_education_school_ids" not in body
+
+
+def test_search_people_sends_school_ids(monkeypatch, mock_requests_response):
+    from apollo.client import find_school_ids, search_people
+
+    captured = {}
+
+    def _post(url, headers, json, timeout, params=None):
+        captured.setdefault("calls", []).append({"url": url, "json": json})
+        if url.endswith("/mixed_companies/search"):
+            return mock_requests_response(
+                200,
+                {"organizations": [{"id": "uw-id", "name": "University of Washington"}]},
+            )
+        return mock_requests_response(200, {"people": []})
+
+    monkeypatch.setattr(requests, "post", _post)
+    school_ids, message = find_school_ids("good-key", ["UW"])
+    assert message == "OK"
+    assert school_ids == ["uw-id"]
+    assert captured["calls"][0]["json"]["q_organization_name"] == "University of Washington"
+
+    search_people(
+        "good-key",
+        ["Product Manager"],
+        person_education_school_ids=school_ids,
+        organization_domains=["microsoft.com"],
+    )
+    assert captured["calls"][1]["json"]["person_education_school_ids"] == ["uw-id"]
+
+    captured["calls"].clear()
+    missing, missing_message = find_school_ids("good-key", ["Not A Real School"])
+    assert missing is None
+    assert "Not A Real School" in missing_message
 
 
 def test_search_people_never_raises_on_network(monkeypatch):

@@ -57,7 +57,10 @@ NEVER log or print the api_key, the sending-mailbox id, or any secret value.
 """
 from __future__ import annotations
 
+import json
+
 import streamlit as st
+import streamlit.components.v1 as components
 
 from apollo.client import (
     add_contacts_to_sequence,
@@ -77,6 +80,7 @@ from personalization.templates import PATH_TEMPLATES, assemble_email, validate_t
 from review.logic import (
     build_contact_payloads,
     map_created_contacts,
+    sheet_copy_text,
     split_contacts_by_origin,
     split_enrollment_outcome,
 )
@@ -101,7 +105,14 @@ apollo_key = st.secrets.get("APOLLO_API_KEY")
 
 # D-11: always exactly one path selected — no placeholder/index=None, since
 # this page (unlike Discovery) has no meaningful "nothing chosen" state.
-selected_path = st.selectbox("Outreach path", PATH_OPTIONS, index=0)
+# Client Sourcing is the campaign this team sends. Discovery's approve
+# button can set review_path before opening this page.
+pending_review_path = st.session_state.pop("pending_review_path", None)
+if pending_review_path in PATH_OPTIONS:
+    st.session_state.review_path = pending_review_path
+elif "review_path" not in st.session_state:
+    st.session_state.review_path = "Client Sourcing"
+selected_path = st.selectbox("Outreach path", PATH_OPTIONS, key="review_path")
 slug = PATH_CONFIG[selected_path]["slug"]
 
 # D-01/D-02/D-13: resolved once the path is known. Never logged/printed.
@@ -165,12 +176,18 @@ if "approve_result" not in st.session_state:
     st.session_state.approve_result = None  # None = no approve attempted yet this session
 if "pending_approval" not in st.session_state:
     st.session_state.pending_approval = None  # a target id list once the dialog confirms
+if "show_sheet_dialog" not in st.session_state:
+    st.session_state.show_sheet_dialog = False
+if "sheet_people" not in st.session_state:
+    st.session_state.sheet_people = []
 
 # One path's approve outcome must never render against another path's rows —
 # clear both whenever the path selector value changes.
 if st.session_state.get("_approve_scope_path") != slug:
     st.session_state.approve_result = None
     st.session_state.pending_approval = None
+    st.session_state.show_sheet_dialog = False
+    st.session_state.sheet_people = []
     st.session_state._approve_scope_path = slug
 
 
@@ -196,6 +213,75 @@ def _confirm_enrollment_dialog(target_ids: list[int], path_label: str) -> None:
     if dialog_col2.button("Keep in Queue", type="secondary"):
         st.session_state.pending_approval = None
         st.rerun()
+
+
+def _dismiss_sheet_dialog() -> None:
+    """Close the sheet popup only after the user clicks outside it."""
+    st.session_state.show_sheet_dialog = False
+
+
+def _copy_rows_button(text: str) -> None:
+    """A copy icon that puts the sheet rows on the clipboard."""
+    payload = json.dumps(text).replace("<", "\\u003c")
+    components.html(
+        f"""
+        <button id="copy" title="Copy rows" aria-label="Copy rows" style="
+            display:inline-flex; align-items:center; gap:8px;
+            border:1px solid rgba(49,51,63,0.2); background:#fff; color:#31333F;
+            border-radius:8px; padding:8px 12px; font:600 14px/1 sans-serif;
+            cursor:pointer;">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none"
+               stroke="currentColor" stroke-width="2" stroke-linecap="round"
+               stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+          </svg>
+          <span id="label">Copy</span>
+        </button>
+        <script>
+          const text = {payload};
+          document.getElementById("copy").onclick = async () => {{
+            try {{
+              await navigator.clipboard.writeText(text);
+            }} catch (err) {{
+              const area = document.createElement("textarea");
+              area.value = text;
+              document.body.appendChild(area);
+              area.select();
+              document.execCommand("copy");
+              area.remove();
+            }}
+            document.getElementById("label").textContent = "Copied";
+          }};
+        </script>
+        """,
+        height=48,
+    )
+
+
+@st.dialog(
+    "Copy into the outreach sheet",
+    width="large",
+    on_dismiss=_dismiss_sheet_dialog,
+)
+def _copy_sheet_dialog() -> None:
+    """Ask for a name before the rows and copy button are shown."""
+    reached_out_by = st.text_input(
+        "Your name",
+        key="sheet_reached_by",
+        placeholder="This fills Reached out by",
+    ).strip()
+    if not reached_out_by:
+        st.caption("Enter your name first. The rows appear after that.")
+        return
+    rows_text = sheet_copy_text(st.session_state.sheet_people, reached_out_by)
+    st.caption(
+        "Click the copy icon, then paste into the Google Sheet. "
+        "There is no header row. This window stays open until you click outside it."
+    )
+    _copy_rows_button(rows_text)
+    st.session_state.sheet_rows_box = rows_text
+    st.text_area("Rows", key="sheet_rows_box", height=280)
 
 
 st.subheader(f"Email Template — {selected_path}")
@@ -364,10 +450,24 @@ if rows is not None:
                         for prospect_id in enrolled_ids:
                             mark_contact_created(prospect_id, prospect_to_contact[prospect_id])
                             mark_sequenced(prospect_id)
-                        # People the teammate left unchecked leave the queue
-                        # but stay stored. The submitted ids stay, including
-                        # anyone Apollo skipped, so those can be retried.
-                        archive_review_queue(slug, keep_ids=target_ids)
+                        # Enrolled people leave because their status is no
+                        # longer drafted. Everyone else, including people
+                        # left unchecked and anyone Apollo skipped, stays.
+                        enrolled_set = set(enrolled_ids)
+                        st.session_state.sheet_people = [
+                            {
+                                "name": row.get("name") or "",
+                                "title": row.get("title") or "",
+                                "company": row.get("company") or "",
+                                "email": row.get("email") or "",
+                                "linkedin_url": row.get("linkedin_url") or "",
+                            }
+                            for row in rows
+                            if row["id"] in enrolled_set
+                        ]
+                        st.session_state.show_sheet_dialog = bool(
+                            st.session_state.sheet_people
+                        )
                         st.session_state.approve_result = {
                             "error": None,
                             "path": slug,
@@ -395,10 +495,10 @@ if rows is not None:
     else:
         n = len(rows)
         st.caption(
-            f"{n} new draft{'' if n == 1 else 's'} from your latest search. "
-            "People you approve are saved. People you leave unchecked are "
-            "saved too, then removed from this list so a later search will "
-            "not ask you to review them again."
+            f"{n} draft{'' if n == 1 else 's'} waiting. "
+            "Check the people you want to add to the campaign. They leave "
+            "this list once they are added. Everyone you leave unchecked "
+            "stays here."
         )
 
         # D-07/D-08/D-12: only apply an approve outcome to the currently
@@ -435,14 +535,54 @@ if rows is not None:
         if "sel_generation" not in st.session_state:
             st.session_state.sel_generation = 0
         force_unchecked = bool(st.session_state.get("sel_force_unchecked"))
-        selectable = any(row["id"] not in enrolled_ids_set for row in rows)
-        if selectable:
-            st.button(
+        selectable_rows = [row for row in rows if row["id"] not in enrolled_ids_set]
+        selected_ids: list[int] = []
+        for row in selectable_rows:
+            select_key = f"sel_{row['id']}_{st.session_state.sel_generation}"
+            if select_key not in st.session_state:
+                st.session_state[select_key] = not force_unchecked
+            if st.session_state[select_key]:
+                selected_ids.append(row["id"])
+
+        if missing_secret_key:
+            st.warning(
+                f"Approving is paused for this path — the secret `{missing_secret_key}` "
+                "is missing. Add it to .streamlit/secrets.toml locally, or the "
+                "Community Cloud secrets console.",
+                icon=":material/error:",
+            )
+        elif st.session_state.opening_line_field_id is None:
+            st.error(
+                f"{st.session_state.opening_line_field_message} Emails would send "
+                "without the personalized opening line, so approving is paused "
+                "until this resolves.",
+                icon=":material/cancel:",
+            )
+
+        select_cols = st.columns(3, gap="small")
+        if selectable_rows:
+            select_cols[0].button(
                 "Deselect all",
                 type="secondary",
                 icon=":material/check_box_outline_blank:",
                 on_click=_deselect_queue,
             )
+        approve_selected_clicked = select_cols[1].button(
+            f"Approve Selected ({len(selected_ids)})",
+            type="secondary",
+            icon=":material/send:",
+            disabled=approve_disabled or not selected_ids,
+        )
+        approve_all_clicked = select_cols[2].button(
+            f"Approve All ({n})",
+            type="primary",
+            icon=":material/send:",
+            disabled=approve_disabled,
+        )
+        if approve_selected_clicked:
+            _confirm_enrollment_dialog(selected_ids, selected_path)
+        if approve_all_clicked:
+            _confirm_enrollment_dialog([r["id"] for r in rows], selected_path)
 
         header_cols = st.columns([1, 3, 3, 3, 2])
         header_cols[0].markdown("**Select**")
@@ -451,7 +591,6 @@ if rows is not None:
         header_cols[3].markdown("**Title**")
         header_cols[4].markdown("**Status**")
 
-        selected_ids: list[int] = []
         for row in rows:
             name = row.get("name") or "—"
             company = row.get("company") or "—"
@@ -475,13 +614,11 @@ if rows is not None:
                 select_key = f"sel_{row['id']}_{st.session_state.sel_generation}"
                 if select_key not in st.session_state:
                     st.session_state[select_key] = not force_unchecked
-                checked = row_cols[0].checkbox(
+                row_cols[0].checkbox(
                     f"Select {name}",
                     key=select_key,
                     label_visibility="collapsed",
                 )
-                if checked:
-                    selected_ids.append(row["id"])
             row_cols[1].write(name)
             row_cols[2].write(company)
             row_cols[3].write(title)
@@ -523,40 +660,21 @@ if rows is not None:
 
         st.session_state.sel_force_unchecked = False
 
-        if missing_secret_key:
-            st.warning(
-                f"Approving is paused for this path — the secret `{missing_secret_key}` "
-                "is missing. Add it to .streamlit/secrets.toml locally, or the "
-                "Community Cloud secrets console.",
-                icon=":material/error:",
-            )
-        elif st.session_state.opening_line_field_id is None:
-            st.error(
-                f"{st.session_state.opening_line_field_message} Emails would send "
-                "without the personalized opening line, so approving is paused "
-                "until this resolves.",
-                icon=":material/cancel:",
-            )
-
-        approve_cols = st.columns(2, gap="small")
-        approve_selected_clicked = approve_cols[0].button(
-            f"Approve Selected ({len(selected_ids)})",
-            type="secondary",
-            icon=":material/send:",
-            disabled=approve_disabled or not selected_ids,
+        st.divider()
+        st.caption(
+            "Clear queue removes everyone still waiting on this page. "
+            "They stay saved, so a later search will not find them again."
         )
-        approve_all_clicked = approve_cols[1].button(
-            f"Approve All ({n})",
-            type="primary",
-            icon=":material/send:",
-            disabled=approve_disabled,
-        )
+        if st.button("Clear queue", icon=":material/delete:"):
+            try:
+                archive_review_queue(slug)
+                st.session_state.approve_result = None
+                st.rerun()
+            except Exception:
+                st.error(
+                    "Couldn't clear the queue — check your internet connection and try again.",
+                    icon=":material/cancel:",
+                )
 
-        # D-09: both buttons open the confirmation dialog rather than firing
-        # an Apollo call directly — see the module docstring for why this is
-        # a deliberate exception to this app's immediate-fire button
-        # convention (irreversibility: real emails send).
-        if approve_selected_clicked:
-            _confirm_enrollment_dialog(selected_ids, selected_path)
-        if approve_all_clicked:
-            _confirm_enrollment_dialog([r["id"] for r in rows], selected_path)
+if st.session_state.show_sheet_dialog and st.session_state.sheet_people:
+    _copy_sheet_dialog()

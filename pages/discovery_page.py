@@ -13,12 +13,12 @@ spends credits) succeeds. Results persist in st.session_state across reruns
 so the count/cost banner and the results table stay visible on screen after
 their respective button click.
 
-Draft generation (Phase 3, D-01) is chained automatically immediately after
-"Enrich & Continue" succeeds — there is no separate button. A per-contact
+Draft generation runs after "Enrich & Continue" and stays on this page until
+"Approve and open review". That button is the first write to the shared
+database, then it opens the Review Queue on the same path. A per-contact
 Claude Haiku opening line (grounded only in Apollo's title/company, D-06)
-plus the path-specific template body is assembled and persisted to
-status='drafted' for every enriched contact, with a progress indicator while
-it runs and a collapsed "View draft" expander per contact once it finishes.
+plus the path-specific template body is shown in a collapsed "View draft"
+expander.
 
 Every external call (search_people, enrich_candidates, dedup_filter,
 insert_enriched, the Claude Haiku personalization loop) is wrapped in
@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from apollo.client import enrich_candidates, search_people
+from apollo.client import enrich_candidates, find_school_ids, search_people
 from db.prospects import dedup_filter, insert_enriched, update_draft
 from discovery.logic import (
     CONTACT_CAP,
@@ -97,10 +97,15 @@ seniority_labels = st.multiselect(
     list(SENIORITY_OPTIONS),
     placeholder="Optional. Leave blank for any level.",
 )
+school_text = st.text_input(
+    "School",
+    placeholder="Optional. e.g. University of Washington",
+)
 st.caption(
     "Results are ordered by how closely the job title matches what you typed. "
     "A company with no one in that role is skipped. Location is where the "
-    "person is based. Apollo cannot filter by LinkedIn connection or by school."
+    "person is based. School keeps people who attended that school. Leave it "
+    "blank to include every school. Apollo cannot filter by LinkedIn connection."
 )
 
 find_disabled = not selected_path or not (
@@ -125,7 +130,14 @@ if st.button(
             locations = to_filter_list(location_text)
             seniorities = [SENIORITY_OPTIONS[label] for label in seniority_labels]
             companies = to_filter_list(companies_text)
-            if companies:
+            schools = to_filter_list(school_text)
+            school_ids = None
+            message = "OK"
+            if schools:
+                school_ids, message = find_school_ids(apollo_key, schools)
+            if schools and school_ids is None:
+                people = None
+            elif companies:
                 groups: list[list[dict]] = []
                 message = "OK"
                 failures = 0
@@ -138,6 +150,7 @@ if st.button(
                         organization_domains=value if kind == "domains" else None,
                         organization_name=value if kind == "name" else None,
                         person_seniorities=seniorities,
+                        person_education_school_ids=school_ids,
                         per_page=100,
                     )
                     if batch is None:
@@ -158,6 +171,7 @@ if st.button(
                     org_keyword_tags,
                     person_locations=locations,
                     person_seniorities=seniorities,
+                    person_education_school_ids=school_ids,
                 )
         except Exception:
             people, message = (
@@ -234,91 +248,75 @@ if find_result is not None:
                     st.session_state.enrich_result = {"error": message, "rows": None}
                     st.session_state.draft_result = None
                 else:
+                    path_label = "Client Sourcing"
+                    slug = PATH_CONFIG[path_label]["slug"]
+                    st.session_state.enrich_result = {
+                        "error": None,
+                        "rows": matches,
+                    }
+                    # Drafts stay in the browser until Approve. Nothing is
+                    # written to Supabase here, so a search can still return
+                    # these people if this batch is abandoned.
                     try:
-                        slug = PATH_CONFIG[selected_path]["slug"]
-                        insert_enriched(matches, path=slug)
-                        st.session_state.enrich_result = {
-                            "error": None,
-                            "rows": matches,
-                        }
+                        total = len(matches)
+                        progress_placeholder = st.empty()
+                        progress_placeholder.progress(
+                            0, text=f"Personalizing drafts... 0/{total}"
+                        )
 
-                        # D-01: draft generation is chained automatically
-                        # here — no second button, no confirmation step.
-                        # This inner block degrades to a draft_result error
-                        # on any unexpected exception (never a traceback,
-                        # never st.stop()) rather than escaping to the
-                        # outer except and falsely reporting enrichment
-                        # itself as failed.
-                        try:
-                            total = len(matches)
-                            progress_placeholder = st.empty()
-                            progress_placeholder.progress(
-                                0, text=f"Personalizing drafts... 0/{total}"
+                        client = make_client(anthropic_key)
+                        draft_rows = []
+                        fallback_count = 0
+
+                        for i, match in enumerate(matches):
+                            title = match.get("title")
+                            company = (
+                                match.get("organization") or {}
+                            ).get("name") or ""
+                            first_name = match.get("first_name") or ""
+
+                            opening_line, source = build_opening_line(
+                                client, title, company, slug
+                            )
+                            if source == "fallback":
+                                fallback_count += 1
+
+                            subject, body = assemble_email(
+                                slug, first_name, company, opening_line
                             )
 
-                            client = make_client(anthropic_key)
-                            draft_rows = []
-                            fallback_count = 0
+                            draft_rows.append(
+                                {
+                                    "name": match.get("name"),
+                                    "company": company,
+                                    "subject": subject,
+                                    "body": body,
+                                    "source": source,
+                                    "person_id": match.get("id"),
+                                    "opening_line": opening_line,
+                                    "first_name": first_name,
+                                }
+                            )
 
-                            for i, match in enumerate(matches):
-                                title = match.get("title")
-                                company = (
-                                    match.get("organization") or {}
-                                ).get("name") or ""
-                                first_name = match.get("first_name") or ""
+                            progress_placeholder.progress(
+                                (i + 1) / total,
+                                text=f"Personalizing drafts... {i + 1}/{total}",
+                            )
 
-                                opening_line, source = build_opening_line(
-                                    client, title, company, slug
-                                )
-                                if source == "fallback":
-                                    fallback_count += 1
-
-                                subject, body = assemble_email(
-                                    slug, first_name, company, opening_line
-                                )
-                                update_draft(
-                                    match.get("id"),
-                                    opening_line,
-                                    source,
-                                    first_name=first_name,
-                                )
-
-                                draft_rows.append(
-                                    {
-                                        "name": match.get("name"),
-                                        "company": company,
-                                        "subject": subject,
-                                        "body": body,
-                                        "source": source,
-                                    }
-                                )
-
-                                progress_placeholder.progress(
-                                    (i + 1) / total,
-                                    text=f"Personalizing drafts... {i + 1}/{total}",
-                                )
-
-                            progress_placeholder.empty()
-                            st.session_state.draft_result = {
-                                "error": None,
-                                "rows": draft_rows,
-                                "fallback_count": fallback_count,
-                                "total": total,
-                            }
-                        except Exception:
-                            st.session_state.draft_result = {
-                                "error": "Draft personalization failed unexpectedly — click Enrich & Continue again to retry.",
-                                "rows": None,
-                            }
+                        progress_placeholder.empty()
+                        st.session_state.draft_result = {
+                            "error": None,
+                            "rows": draft_rows,
+                            "fallback_count": fallback_count,
+                            "total": total,
+                            "slug": slug,
+                            "path_label": path_label,
+                        }
                     except Exception:
-                        # Rule 2: a DB write failure means the "written to
-                        # prospect" guarantee did not hold — surface a
-                        # failure banner rather than a false success.
-                        st.session_state.enrich_result = {
-                            "error": "Contact enrichment failed — check your internet connection and try again.",
+                        st.session_state.draft_result = {
+                            "error": "Draft personalization failed unexpectedly — click Enrich & Continue again to retry.",
                             "rows": None,
                         }
-                        st.session_state.draft_result = None
 
     enrich_result = st.session_state.enrich_result
 
@@ -330,7 +328,8 @@ if find_result is not None:
             count = len(rows)
             plural = "" if count == 1 else "s"
             st.success(
-                f"Enrichment complete — {count} contact{plural} ready.",
+                f"Enrichment complete — {count} contact{plural} ready. "
+                "Nothing is saved until you approve.",
                 icon=":material/check_circle:",
             )
 
@@ -382,3 +381,51 @@ if find_result is not None:
                                 f"Subject: {draft['subject']}\n\n{draft['body']}"
                             )
                             st.code(full_text, language=None)
+
+                    path_label = draft_result.get("path_label") or "Client Sourcing"
+                    already_saved = bool(draft_result.get("saved"))
+                    st.caption(
+                        "These people are not in the shared list yet. "
+                        f"Approve saves them and opens the Review Queue on {path_label}. "
+                        "No email is sent from this button."
+                        if not already_saved
+                        else "These people are already saved. Open the Review Queue to continue."
+                    )
+                    if st.button(
+                        "Open review" if already_saved else "Approve and open review",
+                        type="primary",
+                        icon=":material/fact_check:",
+                    ):
+                        saved = already_saved
+                        if not saved:
+                            try:
+                                insert_enriched(
+                                    [row for row in rows if isinstance(row, dict)],
+                                    path=draft_result.get("slug") or "client_sourcing",
+                                )
+                                for draft in draft_result["rows"]:
+                                    if not draft.get("person_id"):
+                                        continue
+                                    update_draft(
+                                        draft["person_id"],
+                                        draft["opening_line"],
+                                        draft["source"],
+                                        first_name=draft.get("first_name"),
+                                    )
+                                draft_result["saved"] = True
+                                st.session_state.pending_review_path = path_label
+                                saved = True
+                            except Exception as exc:
+                                st.error(
+                                    f"Couldn't save these contacts — {exc}",
+                                    icon=":material/cancel:",
+                                )
+                        if saved:
+                            st.session_state.pending_review_path = path_label
+                            try:
+                                st.switch_page("pages/review_queue_page.py")
+                            except Exception:
+                                st.error(
+                                    "These people are saved. Open Review Queue from the left menu.",
+                                    icon=":material/cancel:",
+                                )

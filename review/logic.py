@@ -145,3 +145,31 @@ def split_enrollment_outcome(
             skipped.append((prospect_id, reason))
 
     return enrolled, skipped
+
+
+def _sheet_cell(value) -> str:
+    """Keep one Google Sheet cell from spilling into the next column or row."""
+    if value is None:
+        return ""
+    return str(value).replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
+
+
+def sheet_copy_text(people: list[dict], reached_out_by: str) -> str:
+    """Tab-separated rows for pasting into the outreach Google Sheet.
+
+    No header row. Columns are Name, Title, Company, Email, LinkedIn URL,
+    then Reached out by.
+    """
+    sender = _sheet_cell(reached_out_by)
+    lines = []
+    for person in people:
+        cells = [
+            _sheet_cell(person.get("name")),
+            _sheet_cell(person.get("title")),
+            _sheet_cell(person.get("company")),
+            _sheet_cell(person.get("email")),
+            _sheet_cell(person.get("linkedin_url")),
+            sender,
+        ]
+        lines.append("\t".join(cells))
+    return "\n".join(lines)

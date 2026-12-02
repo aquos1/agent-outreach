@@ -295,3 +295,26 @@ def test_map_created_contacts_still_merges_both_origins():
     result = map_created_contacts(response, rows)
 
     assert result == {1: "c1", 2: "c2"}
+
+
+def test_sheet_copy_text_is_tab_separated_without_a_header():
+    from review.logic import sheet_copy_text
+
+    text = sheet_copy_text(
+        [
+            {
+                "name": "Jamie Smith",
+                "title": "Head of\nPartnerships",
+                "company": "Acme Co",
+                "email": "jamie@acme.com",
+                "linkedin_url": "https://www.linkedin.com/in/jamie",
+            }
+        ],
+        "Songling",
+    )
+
+    assert text == (
+        "Jamie Smith\tHead of Partnerships\tAcme Co\t"
+        "jamie@acme.com\thttps://www.linkedin.com/in/jamie\tSongling"
+    )
+    assert not text.startswith("Name")

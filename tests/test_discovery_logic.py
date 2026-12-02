@@ -41,13 +41,13 @@ def test_cost_estimate_no_apollo_call():
 
     from discovery.logic import CONTACT_CAP, cost_estimate
 
-    assert CONTACT_CAP == 50
+    assert CONTACT_CAP == 20
 
-    candidates_37 = [{"id": str(i)} for i in range(37)]
+    candidates_12 = [{"id": str(i)} for i in range(12)]
     candidates_60 = [{"id": str(i)} for i in range(60)]
 
-    assert cost_estimate(candidates_37) == 37
-    assert cost_estimate(candidates_60) == 50
+    assert cost_estimate(candidates_12) == 12
+    assert cost_estimate(candidates_60) == 20
 
     # No api_key/network argument on the signature — this is a pure local
     # computation with no Apollo call (D-05).
@@ -118,6 +118,22 @@ def test_interleave_people_mixes_companies_before_the_cap():
 
     assert total == 10
     assert [person["id"] for person in mixed] == ["a0", "z0", "a1", "z1"]
+
+
+def test_school_name_matches_the_exact_university():
+    from discovery.logic import pick_school_id, school_search_name
+
+    organizations = [
+        {"id": "med", "name": "University of Washington - School of Medicine"},
+        {"id": "uw", "name": "University of Washington"},
+        {"id": "bothell", "name": "University of Washington Bothell"},
+    ]
+
+    assert school_search_name("UW") == "University of Washington"
+    assert school_search_name("udub") == "University of Washington"
+    assert pick_school_id(organizations, "UW") == "uw"
+    assert pick_school_id(organizations, "University of Washington") == "uw"
+    assert pick_school_id(organizations, "Washington") is None
 
 
 def test_interleave_people_skips_duplicate_ids():

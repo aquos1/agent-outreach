@@ -198,6 +198,7 @@ def test_insert_enriched_persists_title_and_names(tmp_db_path):
             "title": "Head of Partnerships",
             "organization_name": "Acme Co",
             "email": "jamie@acme.com",
+            "linkedin_url": "https://www.linkedin.com/in/jamie",
         },
     ]
 
@@ -207,16 +208,17 @@ def test_insert_enriched_persists_title_and_names(tmp_db_path):
     try:
         cur = conn.cursor()
         cur.execute(
-            "SELECT title, first_name, last_name FROM prospect WHERE apollo_person_id = ?",
+            "SELECT title, first_name, last_name, linkedin_url FROM prospect WHERE apollo_person_id = ?",
             ("match-1",),
         )
-        title, first_name, last_name = cur.fetchone()
+        title, first_name, last_name, linkedin_url = cur.fetchone()
     finally:
         conn.close()
 
     assert title == "Head of Partnerships"
     assert first_name == "Jamie"
     assert last_name == "Smith"
+    assert linkedin_url == "https://www.linkedin.com/in/jamie"
 
 
 def test_get_drafted_by_path(tmp_db_path):
@@ -529,7 +531,7 @@ def test_dedup_skips_people_already_saved_even_without_enrollment(tmp_db_path):
     assert [person["id"] for person in result] == ["someone-else"]
 
 
-def test_new_search_replaces_the_review_queue_but_keeps_the_rows(tmp_db_path):
+def test_new_search_adds_to_the_review_queue(tmp_db_path):
     from db.schema import ensure_schema
 
     ensure_schema(tmp_db_path)
@@ -565,7 +567,7 @@ def test_new_search_replaces_the_review_queue_but_keeps_the_rows(tmp_db_path):
     update_draft("new-1", "New opener.", "ai", db_path=tmp_db_path)
 
     visible = {row["name"] for row in get_drafted_by_path("client_sourcing", db_path=tmp_db_path)}
-    assert visible == {"New One"}
+    assert visible == {"Old One", "New One"}
 
     conn = sqlite3.connect(tmp_db_path)
     try:
@@ -579,7 +581,7 @@ def test_new_search_replaces_the_review_queue_but_keeps_the_rows(tmp_db_path):
         conn.close()
 
     assert status == "drafted"
-    assert in_queue == 0
+    assert in_queue == 1
 
 
 def test_archive_review_queue_hides_unchecked_and_keeps_the_rest(tmp_db_path):
@@ -639,7 +641,7 @@ def test_archive_review_queue_hides_unchecked_and_keeps_the_rest(tmp_db_path):
     assert still_stored == 1
 
 
-def test_boot_hides_drafts_from_earlier_searches(tmp_db_path):
+def test_boot_keeps_older_drafts_in_the_queue(tmp_db_path):
     from db.schema import ensure_schema
 
     ensure_schema(tmp_db_path)
@@ -665,4 +667,4 @@ def test_boot_hides_drafts_from_earlier_searches(tmp_db_path):
     from db.prospects import get_drafted_by_path
 
     visible = {row["name"] for row in get_drafted_by_path("client_sourcing", db_path=tmp_db_path)}
-    assert visible == {"Latest"}
+    assert visible == {"Earlier", "Latest"}

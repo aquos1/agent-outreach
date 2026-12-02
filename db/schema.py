@@ -99,6 +99,7 @@ _NEW_COLUMNS = [
     ("title", "TEXT"),         # Apollo match title -- backs QUEUE-02's role column
     ("last_name", "TEXT"),     # backs Phase 4's Apollo contact-creation payload
     ("in_queue", "INTEGER NOT NULL DEFAULT 1"),  # 0 = saved, but hidden from Review Queue
+    ("linkedin_url", "TEXT"),
 ]
 
 
@@ -115,27 +116,6 @@ def _migrate_columns(conn: sqlite3.Connection) -> None:
         except sqlite3.OperationalError as e:
             if "duplicate column name" not in str(e):
                 raise
-
-
-def _archive_older_draft_batches(conn: sqlite3.Connection) -> None:
-    """Hide drafted contacts older than the latest batch for their path.
-
-    The latest batch is every draft created within two minutes of that
-    path's newest draft. Older drafts stay stored so search will not offer
-    those people again. Safe to run on every boot.
-    """
-    conn.execute(
-        """
-        UPDATE prospect
-        SET in_queue = 0
-        WHERE status = 'drafted'
-          AND in_queue = 1
-          AND created_at < datetime(
-                (SELECT MAX(p2.created_at) FROM prospect p2
-                 WHERE p2.path = prospect.path AND p2.status = 'drafted'),
-                '-2 minutes')
-        """
-    )
 
 
 POSTGRES_DDL = """
@@ -161,7 +141,8 @@ CREATE TABLE IF NOT EXISTS prospect (
     draft_source        TEXT,
     title               TEXT,
     last_name           TEXT,
-    in_queue            INTEGER NOT NULL DEFAULT 1
+    in_queue            INTEGER NOT NULL DEFAULT 1,
+    linkedin_url        TEXT
 );
 
 CREATE TABLE IF NOT EXISTS email_events (
@@ -190,64 +171,11 @@ CREATE TABLE IF NOT EXISTS template_override (
 );
 """
 
-_COPY_TABLES = ("prospect", "email_events", "template_override")
-
-
 def _execute_postgres_script(conn, script: str) -> None:
     for statement in script.split(";"):
         statement = statement.strip()
         if statement:
             conn.execute(statement)
-
-
-def _archive_older_draft_batches_postgres(conn) -> None:
-    conn.execute(
-        """
-        UPDATE prospect
-        SET in_queue = 0
-        WHERE status = 'drafted'
-          AND in_queue = 1
-          AND created_at < (
-                SELECT MAX(p2.created_at) FROM prospect p2
-                WHERE p2.path = prospect.path AND p2.status = 'drafted'
-              ) - interval '2 minutes'
-        """
-    )
-
-
-def _copy_local_rows_if_remote_empty(conn) -> None:
-    """Copy this computer's contact file once, when Supabase has no contacts yet."""
-    local_path = "db/outreach.db"
-    if not os.path.exists(local_path):
-        return
-    remote_count = conn.cursor().execute("SELECT COUNT(*) FROM prospect").fetchone()[0]
-    if remote_count:
-        return
-
-    local = sqlite3.connect(local_path)
-    try:
-        for table in _COPY_TABLES:
-            columns = [
-                row[1]
-                for row in local.execute(f"PRAGMA table_info({table})").fetchall()
-            ]
-            rows = local.execute(f"SELECT {', '.join(columns)} FROM {table}").fetchall()
-            if not rows:
-                continue
-            placeholders = ", ".join(["?"] * len(columns))
-            column_list = ", ".join(columns)
-            for row in rows:
-                conn.execute(
-                    f"INSERT INTO {table} ({column_list}) VALUES ({placeholders})",
-                    tuple(row),
-                )
-            if "id" in columns:
-                conn.execute(
-                    f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
-                    f"GREATEST((SELECT COALESCE(MAX(id), 1) FROM {table}), 1))"
-                )
-    finally:
-        local.close()
 
 
 def _ensure_postgres() -> None:
@@ -257,8 +185,7 @@ def _ensure_postgres() -> None:
     try:
         _execute_postgres_script(conn, POSTGRES_DDL)
         _execute_postgres_script(conn, VIEW_DDL)
-        _copy_local_rows_if_remote_empty(conn)
-        _archive_older_draft_batches_postgres(conn)
+        conn.execute("ALTER TABLE prospect ADD COLUMN IF NOT EXISTS linkedin_url TEXT")
         conn.commit()
     finally:
         conn.close()
@@ -286,7 +213,6 @@ def ensure_schema(db_path: str = "db/outreach.db") -> None:
         conn.executescript(DDL)
         conn.executescript(VIEW_DDL)
         _migrate_columns(conn)
-        _archive_older_draft_batches(conn)
         conn.commit()
     finally:
         conn.close()

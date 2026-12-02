@@ -119,17 +119,11 @@ def insert_enriched(
     conn = connect(db_path)
     try:
         cur = conn.cursor()
-        if rows:
-            # A new search replaces the visible queue. The previous drafts stay
-            # stored, so those people are not offered again.
-            cur.execute(
-                "UPDATE prospect SET in_queue = 0, updated_at = CURRENT_TIMESTAMP "
-                "WHERE path = ? AND status = 'drafted' AND in_queue = 1",
-                (path,),
-            )
         count = 0
         for match in rows:
-            name = match.get("name")
+            name = match.get("name") or " ".join(
+                part for part in (match.get("first_name"), match.get("last_name")) if part
+            ) or "Unknown"
             organization = match.get("organization") or {}
             company = organization.get("name") or match.get("organization_name")
             email = match.get("email")
@@ -137,6 +131,9 @@ def insert_enriched(
             title = match.get("title")
             first_name = match.get("first_name")
             last_name = match.get("last_name")
+            linkedin_url = match.get("linkedin_url")
+            if linkedin_url is not None:
+                linkedin_url = str(linkedin_url)
 
             company_domain = _domain_from_url(organization.get("website_url"))
             if not company_domain:
@@ -145,8 +142,8 @@ def insert_enriched(
             cur.execute(
                 "INSERT INTO prospect "
                 "(name, company, company_domain, apollo_person_id, email, path, "
-                "status, title, first_name, last_name) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'enriched', ?, ?, ?)",
+                "status, title, first_name, last_name, linkedin_url) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'enriched', ?, ?, ?, ?)",
                 (
                     name,
                     company,
@@ -157,6 +154,7 @@ def insert_enriched(
                     title,
                     first_name,
                     last_name,
+                    linkedin_url,
                 ),
             )
             count += 1
@@ -198,10 +196,11 @@ def update_draft(
 def archive_review_queue(
     path: str, keep_ids: list[int] | None = None, db_path: str = "db/outreach.db"
 ) -> None:
-    """Remove drafted contacts from the Review Queue without deleting them.
+    """Hide drafted contacts from the Review Queue without deleting them.
 
-    keep_ids stay visible, so a person Apollo skipped can still be retried.
-    Everyone else stays stored and is skipped by later searches.
+    Used by Clear queue. Hidden people stay stored, so search will not offer
+    them again. keep_ids stay visible when a caller needs to clear only part
+    of the queue.
     """
     conn = connect(db_path)
     try:
@@ -230,9 +229,9 @@ def get_drafted_by_path(
 ) -> list[dict]:
     """Return the drafted prospects still waiting in this path's review queue.
 
-    Older batches stay in the table with in_queue = 0. They are saved so
-    search will not offer them again, and they are not shown here. Apollo
-    skips that were kept in the queue remain visible so they can be retried.
+    People stay here across searches until they are added to a campaign or
+    Clear queue hides them. Hidden rows stay stored so search will not offer
+    them again.
 
     Follows dedup_filter's connection lifecycle exactly: connect -> execute
     -> fetchall inside try/finally, transform into plain dicts outside the
@@ -243,7 +242,7 @@ def get_drafted_by_path(
         cur = conn.cursor()
         cur.execute(
             "SELECT id, name, first_name, last_name, company, company_domain, "
-            "email, title, path, opening_line FROM prospect "
+            "email, title, path, opening_line, linkedin_url FROM prospect "
             "WHERE status = 'drafted' AND path = ? AND in_queue = 1 ORDER BY id",
             (path_slug,),
         )

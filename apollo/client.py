@@ -156,6 +156,7 @@ def search_people(
     organization_domains: list[str] | None = None,
     organization_name: str | None = None,
     person_seniorities: list[str] | None = None,
+    person_education_school_ids: list[str] | None = None,
     per_page: int = 100,
     page: int = 1,
 ) -> tuple[list[dict] | None, str]:
@@ -174,6 +175,8 @@ def search_people(
         payload["person_locations"] = person_locations
     if person_seniorities:
         payload["person_seniorities"] = person_seniorities
+    if person_education_school_ids:
+        payload["person_education_school_ids"] = person_education_school_ids
     if organization_domains:
         payload["q_organization_domains_list"] = organization_domains
     elif organization_name:
@@ -195,6 +198,43 @@ def search_people(
 
     data = resp.json()
     return data.get("people", []), "OK"
+
+
+def find_school_ids(api_key: str, schools: list[str]) -> tuple[list[str] | None, str]:
+    """Resolve school names to Apollo organization ids. 0 credits.
+
+    People search filters alumni by id, not by the typed name. Returns
+    (ids, "OK") when every name matches one school exactly, or
+    (None, message) on the first failure. Never raises.
+    """
+    from discovery.logic import pick_school_id, school_search_name
+
+    ids: list[str] = []
+    for school in schools:
+        query = school_search_name(school)
+        resp = _post_with_retry(
+            f"{APOLLO_BASE}/mixed_companies/search",
+            api_key,
+            {"q_organization_name": query, "per_page": 10, "page": 1},
+        )
+        if resp is None:
+            return None, "Contact search failed — check your internet connection and try again."
+        if resp.status_code == 401:
+            return None, "Apollo connection failed — check that APOLLO_API_KEY is set correctly in Streamlit secrets."
+        if resp.status_code == 403:
+            return None, "Apollo connection failed — this key is not a Master API key. Check Apollo Settings → Integrations → API Keys."
+        if resp.status_code == 429:
+            return None, "Apollo is rate-limiting search requests right now — please wait a moment and try again."
+        if resp.status_code != 200:
+            return None, f"Contact search failed — unexpected status {resp.status_code}."
+        school_id = pick_school_id(resp.json().get("organizations") or [], school)
+        if not school_id:
+            return None, (
+                f'Apollo couldn\'t find a school named "{school.strip()}". '
+                "Use the full name, like University of Washington."
+            )
+        ids.append(school_id)
+    return ids, "OK"
 
 
 def bulk_match_people(api_key: str, details: list[dict]) -> tuple[list[dict] | None, str]:

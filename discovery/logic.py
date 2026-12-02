@@ -8,7 +8,7 @@ themselves — build_search_filters intentionally takes no path argument.
 """
 from __future__ import annotations
 
-CONTACT_CAP = 50
+CONTACT_CAP = 20
 
 # Exact labels/order per 02-UI-SPEC.md Copywriting Contract (PATH-01 source of truth).
 PATH_OPTIONS = [
@@ -78,6 +78,33 @@ def company_query(company: str) -> tuple[str, list[str] | str]:
         slug = "".join(ch for ch in company.lower() if ch.isalnum())
         return "domains", [f"{slug}.com"]
     return "name", company
+
+
+# Short names teammates type for the schools this org actually searches.
+SCHOOL_ALIASES = {
+    "uw": "University of Washington",
+    "udub": "University of Washington",
+}
+
+
+def school_search_name(school: str) -> str:
+    """Expand a short school nickname to the name Apollo has on file."""
+    cleaned = school.strip()
+    return SCHOOL_ALIASES.get(cleaned.lower(), cleaned)
+
+
+def pick_school_id(organizations: list[dict], school: str) -> str | None:
+    """Return the Apollo id whose organization name matches the school exactly.
+
+    A search for "University of Washington" also returns the medical school
+    and other campuses. Only the exact name is the alumni filter.
+    """
+    wanted = school_search_name(school).lower()
+    for organization in organizations:
+        name = (organization.get("name") or "").strip().lower()
+        if name == wanted and organization.get("id"):
+            return organization["id"]
+    return None
 
 
 def interleave_people(groups: list[list[dict]], cap: int) -> tuple[list[dict], int]:
